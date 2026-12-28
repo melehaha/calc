@@ -35,9 +35,35 @@
 
     .row {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
+      grid-template-columns: repeat(3, minmax(0, 1fr));
       gap: 12px;
     }
+
+    .rate-source, .rate-info {
+      display: block;
+      margin-top: 5px;
+      color: #bdbdbd;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+
+    .rate-info { color: #9eccc1; }
+    .rate-info.manual { color: #f2c689; }
+    .rate-action {
+      background: none;
+      border: 0;
+      padding: 6px 0;
+      color: #accbf5;
+      cursor: pointer;
+      font: inherit;
+      font-size: 13px;
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+
+    .rate-action:disabled { color: #aaa; cursor: default; }
+    .rate-footer { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 18px; margin-top: 8px; }
+    .rate-footer small { color: #aaa; font-size: 12px; }
 
     label {
       display: block;
@@ -154,19 +180,30 @@
 
       <div class="row">
         <label>
-          Йена, ₽
-          <input id="jpyRate" type="number" value="0.495" step="0.0001">
+          Иена, ₽
+          <input id="jpyRate" type="text" inputmode="decimal" aria-label="Иена, ₽" placeholder="Курс" autocomplete="off">
+          <span class="rate-source">АТБ · отправка перевода</span>
+          <span class="rate-info" id="JPYinfo">Загрузка…</span>
         </label>
 
         <label>
           Евро, ₽
-          <input id="eurRate" type="number" value="86" step="0.01">
+          <input id="eurRate" type="text" inputmode="decimal" aria-label="Евро, ₽" placeholder="Курс" autocomplete="off">
+          <span class="rate-source">ЦБ РФ · официальный</span>
+          <span class="rate-info" id="EURinfo">Загрузка…</span>
         </label>
 
         <label>
           Доллар, ₽
-          <input id="usdRate" type="number" value="78" step="0.01">
+          <input id="usdRate" type="text" inputmode="decimal" aria-label="Доллар, ₽" placeholder="Курс" autocomplete="off">
+          <span class="rate-source">АТБ · продажа в отделении</span>
+          <span class="rate-info" id="USDinfo">Загрузка…</span>
         </label>
+      </div>
+
+      <div class="rate-footer">
+        <button type="button" class="rate-action" id="refreshRates">Обновить курсы</button>
+        <small>Отделения АТБ и время — Владивосток</small>
       </div>
 
       <label>
@@ -223,7 +260,7 @@
       <h2>Расчёт</h2>
 
       <div id="modeBadge" class="badge">Обычный расчёт</div>
-      <div class="result-total" id="totalResult">0 ₽</div>
+      <div class="result-total" id="totalResult">—</div>
 
       <div id="breakdown"></div>
 
@@ -238,6 +275,107 @@
   </div>
 
   <script>
+    const refresh = document.getElementById("refreshRates");
+    const fields = ["JPY", "EUR", "USD"].map(code => {
+      const input = document.getElementById(code.toLowerCase() + "Rate");
+      const info = document.getElementById(code + "info");
+      const reset = document.createElement("button");
+      reset.type = "button";
+      reset.className = "rate-action";
+      reset.hidden = true;
+      reset.textContent = "Вернуть курс " + code;
+      const label = input.closest("label");
+      const group = document.createElement("div");
+      label.before(group);
+      group.append(label, reset);
+      const field = {code, input, info, reset, manual: false, quote: null};
+      input.addEventListener("input", () => {
+        field.manual = true;
+        paint(field);
+      });
+      reset.addEventListener("click", () => {
+        field.manual = false;
+        paint(field);
+        calculate();
+      });
+      return field;
+    });
+
+    function paint(field) {
+      const {code, input, info, manual, quote} = field;
+      const current = quote && quote.expires > Date.now();
+      field.reset.hidden = !manual || !current;
+      info.classList.toggle("manual", manual || !current);
+      if (manual) {
+        info.textContent = readNumber(input) ? "Введено вручную" : "Введите курс";
+        return;
+      }
+      input.value = current ? String(quote.value).replace(".", ",") : "";
+      info.textContent = current ? quote.label : "Введите курс вручную";
+    }
+
+    function readNumber(input) {
+      const raw = input.value.trim().replace(",", ".");
+      const n = Number(raw);
+      return /^\d*\.?\d+$/.test(raw) && Number.isFinite(n) && n > 0 ? n : 0;
+    }
+
+    function parseQuote(code, q, started) {
+      if (!Number.isFinite(q?.value) || q.value <= 0 || !Number.isFinite(q.validFor)
+          || q.validFor <= 0 || q.validFor > 2400000 || !Number.isFinite(Date.parse(q.asOf))) return null;
+      const date = new Date(q.asOf);
+      const label = code === "EUR"
+        ? "С " + date.toLocaleDateString("ru-RU", {timeZone:"UTC"})
+        : date.toLocaleString("ru-RU", {timeZone:"Asia/Vladivostok", day:"2-digit",
+            month:"2-digit", hour:"2-digit", minute:"2-digit"});
+      return {value:q.value, expires:started + q.validFor, label};
+    }
+
+    let loading = false;
+    let timer;
+    async function loadRates() {
+      if (loading) return;
+      loading = true;
+      clearTimeout(timer);
+      refresh.disabled = true;
+      refresh.textContent = "Обновляю…";
+      const started = Date.now();
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 6500);
+      let data;
+      try {
+        const response = await fetch("https://voronacar-atb-jpy.meleshkoiliaandreevich.workers.dev/v1/calc", {
+          cache:"no-store", credentials:"omit", signal:controller.signal
+        });
+        if (response.ok) data = await response.json();
+      } catch {
+        // The form remains editable without a connection.
+      } finally {
+        clearTimeout(timeout);
+      }
+      loading = false;
+      refresh.disabled = false;
+      refresh.textContent = "Обновить курсы";
+      let delay = 30 * 60000;
+      for (const field of fields) {
+        const quote = parseQuote(field.code, data?.[field.code], started);
+        field.quote = quote;
+        paint(field);
+        delay = Math.min(delay, quote ? quote.expires - Date.now() : 5 * 60000);
+      }
+      calculate();
+      timer = setTimeout(loadRates, Math.max(delay, 5000));
+    }
+
+    refresh.addEventListener("click", loadRates);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && fields.some(f => f.quote && f.quote.expires <= Date.now())) {
+        fields.forEach(paint);
+        calculate();
+        loadRates();
+      }
+    });
+
     const inputs = document.querySelectorAll("input, select");
 
     inputs.forEach(input => {
@@ -380,9 +518,7 @@
     }
 
     function calculate() {
-      const jpyRate = Number(document.getElementById("jpyRate").value) || 0;
-      const eurRate = Number(document.getElementById("eurRate").value) || 0;
-      const usdRate = Number(document.getElementById("usdRate").value) || 0;
+      const [jpyRate, eurRate, usdRate] = fields.map(f => readNumber(f.input));
 
       const bidJpy = Number(document.getElementById("bidJpy").value) || 0;
       const ageGroup = document.getElementById("ageGroup").value;
@@ -455,6 +591,13 @@
         modeBadge.className = "badge";
       }
 
+      if (!jpyRate || !eurRate || !usdRate) {
+        document.getElementById("totalResult").textContent = "—";
+        document.getElementById("breakdown").textContent = loading
+          ? "Загружаю курсы…"
+          : "Для расчёта укажите курс: " + fields.filter(f => !readNumber(f.input)).map(f => f.code).join(", ");
+        return;
+      }
       document.getElementById("totalResult").textContent = moneyRub(total);
 
       document.getElementById("breakdown").innerHTML = `
@@ -525,6 +668,7 @@
       `;
     }
 
+    loadRates();
     calculate();
   </script>
 </body>
