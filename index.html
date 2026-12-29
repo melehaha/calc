@@ -303,15 +303,22 @@
 
     function paint(field) {
       const {code, input, info, manual, quote} = field;
-      const current = quote && quote.expires > Date.now();
+      const current = Boolean(quote);
+      const saved = current && (quote.stale || quote.expires <= Date.now());
       field.reset.hidden = !manual || !current;
-      info.classList.toggle("manual", manual || !current);
+      info.classList.toggle("manual", manual || !current || saved);
       if (manual) {
         info.textContent = readNumber(input) ? "Введено вручную" : "Введите курс";
         return;
       }
       input.value = current ? String(quote.value).replace(".", ",") : "";
       info.textContent = current ? quote.label : "Введите курс вручную";
+      if (saved) {
+        info.textContent += " · Сохранённый курс";
+        if (code === "EUR" && Number.isFinite(Date.parse(quote.checkedAt))) {
+          info.textContent += " · Проверен: " + vladTime(quote.checkedAt);
+        }
+      }
     }
 
     function readNumber(input) {
@@ -320,15 +327,29 @@
       return /^\d*\.?\d+$/.test(raw) && Number.isFinite(n) && n > 0 ? n : 0;
     }
 
+    const storageKey = "voronacar:rates:v2";
+    function vladTime(value) {
+      return new Date(value).toLocaleString("ru-RU", {timeZone:"Asia/Vladivostok", day:"2-digit",
+        month:"2-digit", year:"numeric", hour:"2-digit", minute:"2-digit"});
+    }
+
     function parseQuote(code, q, started) {
       if (!Number.isFinite(q?.value) || q.value <= 0 || !Number.isFinite(q.validFor)
           || q.validFor <= 0 || q.validFor > 2400000 || !Number.isFinite(Date.parse(q.asOf))) return null;
       const date = new Date(q.asOf);
       const label = code === "EUR"
         ? "С " + date.toLocaleDateString("ru-RU", {timeZone:"UTC"})
-        : date.toLocaleString("ru-RU", {timeZone:"Asia/Vladivostok", day:"2-digit",
-            month:"2-digit", hour:"2-digit", minute:"2-digit"});
-      return {value:q.value, expires:started + q.validFor, label};
+        : vladTime(date);
+      return {value:q.value, asOf:q.asOf, checkedAt:q.checkedAt, stale:q.stale === true,
+        validFor:q.validFor, expires:started + q.validFor, label};
+    }
+
+    function chooseQuote(previous, next) {
+      if (previous && (!next || next.asOf < previous.asOf ||
+          (previous.asOf === next.asOf && (previous.checkedAt || "") > (next.checkedAt || "")))) {
+        return {...previous, stale:true};
+      }
+      return next;
     }
 
     async function fetchRatesJson(url, timeoutMs) {
@@ -358,7 +379,7 @@
       const age = Date.parse(data.requested) - Date.parse(data.effective);
       if (!Number.isFinite(age) || age < 0 || age > 14 * 86400000) return null;
       return parseQuote("EUR", {
-        value:data.eurRate, asOf:data.effective, validFor:data.validFor
+        value:data.eurRate, asOf:data.effective, validFor:data.validFor, checkedAt:new Date(started).toISOString()
       }, started);
     }
 
@@ -373,14 +394,17 @@
       const started = Date.now();
       const data = await fetchRatesJson("https://voronacar-atb-jpy.meleshkoiliaandreevich.workers.dev/v1/calc", 6500);
       const euro = fields.find(field => field.code === "EUR");
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem(storageKey) || "{}") || {}; } catch {}
       for (const field of fields) {
-        field.quote = parseQuote(field.code, data?.[field.code], started);
+        const previous = field.quote || parseQuote(field.code, saved[field.code], started);
+        field.quote = chooseQuote(previous, parseQuote(field.code, data?.[field.code], started));
         paint(field);
       }
-      if (!euro.quote || euro.quote.expires <= Date.now()) {
-        if (!euro.manual) euro.info.textContent = "Проверяю курс ЦБ…";
+      if (!euro.quote || euro.quote.stale || euro.quote.expires <= Date.now()) {
+        if (!euro.manual && !euro.quote) euro.info.textContent = "Проверяю курс ЦБ…";
         calculate();
-        euro.quote = await fallbackEuro();
+        euro.quote = chooseQuote(euro.quote, await fallbackEuro());
         paint(euro);
       }
       loading = false;
@@ -390,8 +414,11 @@
       for (const field of fields) {
         const quote = field.quote;
         if (quote && quote.expires <= Date.now()) paint(field);
-        delay = Math.min(delay, quote ? quote.expires - Date.now() : 5 * 60000);
+        delay = Math.min(delay, quote && !quote.stale ? quote.expires - Date.now() : 5 * 60000);
       }
+      try {
+        localStorage.setItem(storageKey,JSON.stringify(Object.fromEntries(fields.map(f=>[f.code,f.quote]))));
+      } catch {}
       calculate();
       timer = setTimeout(loadRates, Math.max(delay, 5000));
     }
